@@ -1,25 +1,33 @@
+from pathlib import Path
+
 import chromadb
 from sentence_transformers import SentenceTransformer
 
 
 # ============================================================
-# CONFIGURATION
+# PROJECT PATH
 # ============================================================
 
-CHROMA_DIR = "chroma_db"
+CURRENT_FILE = Path(__file__).resolve()
+PROJECT_ROOT = CURRENT_FILE.parents[2]
 
+CHROMA_DIR = PROJECT_ROOT / "chroma_db"
 COLLECTION_NAME = "government_policies"
 
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 
 
 # ============================================================
 # LOAD EMBEDDING MODEL
 # ============================================================
 
+print("\nLoading embedding model...")
+
 embedding_model = SentenceTransformer(
-    EMBEDDING_MODEL
+    EMBEDDING_MODEL_NAME
 )
+
+print("Embedding model loaded.")
 
 
 # ============================================================
@@ -27,204 +35,30 @@ embedding_model = SentenceTransformer(
 # ============================================================
 
 client = chromadb.PersistentClient(
-    path=CHROMA_DIR
-)
-
-collection = client.get_collection(
-    name=COLLECTION_NAME
+    path=str(CHROMA_DIR)
 )
 
 
 # ============================================================
-# QUERY EXPANSION
+# GET COLLECTION
 # ============================================================
 
-def expand_query(query):
-    """
-    Generate several search queries related to the
-    original question.
+def get_collection():
 
-    This improves recall by searching for the same
-    information using different wording.
-    """
+    try:
 
-    query_lower = query.lower()
+        return client.get_collection(
+            name=COLLECTION_NAME
+        )
 
-    queries = [
-        query
-    ]
+    except Exception as e:
 
-    # --------------------------------------------------------
-    # PMAY-U 2.0 eligibility
-    # --------------------------------------------------------
-
-    if (
-        "eligib" in query_lower
-        or "eligible" in query_lower
-        or "criteria" in query_lower
-        or "who" in query_lower
-    ):
-
-        queries.extend([
-            "Who is eligible for PMAY-U 2.0?",
-            "PMAY-U 2.0 beneficiaries",
-            "eligibility for PMAY-U 2.0",
-            "PMAY-U 2.0 eligibility details",
-            "conditions for PMAY-U 2.0 beneficiaries",
-            "PMAY-U 2.0 eligibility criteria EWS LIG MIG",
-            "PMAY-U 2.0 no pucca house eligibility",
-            "PMAY-U 2.0 previous housing scheme eligibility"
-        ])
-
-
-    # --------------------------------------------------------
-    # Income-related questions
-    # --------------------------------------------------------
-
-    if (
-        "income" in query_lower
-        or "ews" in query_lower
-        or "lig" in query_lower
-        or "mig" in query_lower
-    ):
-
-        queries.extend([
-            "PMAY-U 2.0 EWS income limit",
-            "PMAY-U 2.0 LIG income limit",
-            "PMAY-U 2.0 MIG income limit",
-            "PMAY-U 2.0 annual income criteria",
-            "PMAY-U 2.0 income ₹3 lakh ₹6 lakh ₹9 lakh"
-        ])
-
-
-    # --------------------------------------------------------
-    # Remove duplicate queries
-    # --------------------------------------------------------
-
-    unique_queries = []
-
-    for q in queries:
-
-        if q not in unique_queries:
-            unique_queries.append(q)
-
-    return unique_queries
-
-
-# ============================================================
-# IMPORTANT TERM BOOSTING
-# ============================================================
-
-def calculate_keyword_boost(
-    text,
-    query
-):
-    """
-    Give additional score to documents containing
-    important terms.
-
-    This helps retrieve the actual eligibility section
-    instead of unrelated chunks from the same page.
-    """
-
-    text_lower = text.lower()
-
-    query_lower = query.lower()
-
-    boost = 0.0
-
-
-    # --------------------------------------------------------
-    # General eligibility terms
-    # --------------------------------------------------------
-
-    eligibility_terms = [
-        "eligibility criteria",
-        "eligible",
-        "beneficiaries",
-        "ews",
-        "lig",
-        "mig",
-        "pucca house",
-        "annual income",
-        "income criteria",
-        "income"
-    ]
-
-    for term in eligibility_terms:
-
-        if term in text_lower:
-            boost += 0.05
-
-
-    # --------------------------------------------------------
-    # Very important PMAY eligibility phrases
-    # --------------------------------------------------------
-
-    important_phrases = [
-        "no pucca house",
-        "anywhere in the country",
-        "annual income",
-        "up to ₹3 lakh",
-        "₹3 lakh up to ₹6 lakh",
-        "₹6 lakh up to ₹9 lakh",
-        "ews households",
-        "lig is defined",
-        "mig is defined",
-        "last 20 years"
-    ]
-
-    for phrase in important_phrases:
-
-        if phrase in text_lower:
-            boost += 0.15
-
-
-    # --------------------------------------------------------
-    # Query-specific boosting
-    # --------------------------------------------------------
-
-    if "income" in query_lower:
-
-        income_terms = [
-            "annual income",
-            "₹3 lakh",
-            "₹6 lakh",
-            "₹9 lakh",
-            "ews",
-            "lig",
-            "mig"
-        ]
-
-        for term in income_terms:
-
-            if term in text_lower:
-                boost += 0.12
-
-
-    if (
-        "eligib" in query_lower
-        or "criteria" in query_lower
-        or "who" in query_lower
-    ):
-
-        criteria_terms = [
-            "eligibility criteria",
-            "no pucca house",
-            "ews",
-            "lig",
-            "mig",
-            "last 20 years",
-            "eligible"
-        ]
-
-        for term in criteria_terms:
-
-            if term in text_lower:
-                boost += 0.10
-
-
-    return boost
+        raise RuntimeError(
+            f"\nChromaDB collection "
+            f"'{COLLECTION_NAME}' does not exist.\n"
+            f"Please run ingestion first.\n\n"
+            f"Original error: {e}"
+        )
 
 
 # ============================================================
@@ -236,299 +70,167 @@ def search(
     top_k=5
 ):
     """
-    Perform multi-query retrieval and re-rank results.
+    Perform semantic search.
 
-    Returns a list of dictionaries:
+    IMPORTANT:
+    This function returns a DICTIONARY,
+    not a list.
 
-    [
-        {
-            "text": "...",
-            "source": "...",
-            "page": 17,
-            "distance": 0.45
-        }
-    ]
+    Expected structure:
+
+    {
+        "documents": [...],
+        "metadatas": [...],
+        "distances": [...]
+    }
     """
 
-    expanded_queries = expand_query(query)
+    collection = get_collection()
 
+    # --------------------------------------------------------
+    # Create query embedding
+    # --------------------------------------------------------
 
-    print("\n" + "=" * 70)
-    print("EXPANDED QUERIES")
-    print("=" * 70)
-
-    for i, q in enumerate(
-        expanded_queries,
-        start=1
-    ):
-
-        print(f"{i}. {q}")
-
-
-    # ========================================================
-    # RETRIEVE MORE CANDIDATES
-    # ========================================================
-
-    # Retrieve more than final top_k.
-    #
-    # This is important because query expansion may retrieve
-    # several different chunks containing useful information.
-
-    candidate_k = max(
-        top_k * 3,
-        10
+    query_embedding = embedding_model.encode(
+        query,
+        normalize_embeddings=True
     )
 
+    # --------------------------------------------------------
+    # Query ChromaDB
+    # --------------------------------------------------------
 
-    candidates = []
-
-
-    # ========================================================
-    # SEARCH EACH QUERY
-    # ========================================================
-
-    for expanded_query in expanded_queries:
-
-        query_embedding = embedding_model.encode(
-            expanded_query
-        )
-
-
-        results = collection.query(
-
-            query_embeddings=[
-                query_embedding.tolist()
-            ],
-
-            n_results=candidate_k
-        )
-
-
-        documents = results.get(
+    results = collection.query(
+        query_embeddings=[
+            query_embedding.tolist()
+        ],
+        n_results=top_k,
+        include=[
             "documents",
-            [[]]
-        )[0]
-
-        metadatas = results.get(
             "metadatas",
-            [[]]
-        )[0]
-
-        distances = results.get(
-            "distances",
-            [[]]
-        )[0]
-
-
-        # ----------------------------------------------------
-        # Convert ChromaDB results into normal dictionaries
-        # ----------------------------------------------------
-
-        for i in range(
-            len(documents)
-        ):
-
-            document = documents[i]
-
-            metadata = metadatas[i]
-
-            distance = distances[i]
-
-
-            candidates.append({
-
-                "text": document,
-
-                "source": metadata.get(
-                    "source",
-                    "Unknown"
-                ),
-
-                "page": metadata.get(
-                    "page",
-                    "Unknown"
-                ),
-
-                "distance": float(
-                    distance
-                ),
-
-                "query": expanded_query
-            })
-
-
-    # ========================================================
-    # REMOVE DUPLICATES
-    # ========================================================
-
-    unique_results = {}
-
-
-    for result in candidates:
-
-        # Text is generally unique for each chunk.
-        # Using text prevents the same chunk from appearing
-        # repeatedly because of multiple expanded queries.
-
-        key = result["text"].strip()
-
-
-        if key not in unique_results:
-
-            unique_results[key] = result
-
-        else:
-
-            # Keep the result with the better distance.
-
-            if (
-                result["distance"]
-                <
-                unique_results[key]["distance"]
-            ):
-
-                unique_results[key] = result
-
-
-    candidates = list(
-        unique_results.values()
+            "distances"
+        ]
     )
 
+    # --------------------------------------------------------
+    # Normalize ChromaDB result
+    # --------------------------------------------------------
 
-    # ========================================================
-    # RE-RANK
-    # ========================================================
-
-    for result in candidates:
-
-        text = result["text"]
-
-        distance = result["distance"]
-
-
-        # Smaller Chroma distance = better match.
-        #
-        # Convert distance into a similarity-like score.
-
-        semantic_score = 1 / (
-            1 + distance
-        )
-
-
-        keyword_boost = calculate_keyword_boost(
-            text,
-            query
-        )
-
-
-        result["ranking_score"] = (
-            semantic_score
-            + keyword_boost
-        )
-
-
-    # ========================================================
-    # SORT RESULTS
-    # ========================================================
-
-    candidates.sort(
-        key=lambda x: x["ranking_score"],
-        reverse=True
+    documents = results.get(
+        "documents",
+        [[]]
     )
 
+    metadatas = results.get(
+        "metadatas",
+        [[]]
+    )
 
-    # ========================================================
-    # FINAL TOP-K
-    # ========================================================
+    distances = results.get(
+        "distances",
+        [[]]
+    )
 
-    final_results = candidates[
-        :top_k
-    ]
+    # Chroma returns nested lists because there may
+    # be multiple queries.
 
+    documents = (
+        documents[0]
+        if documents
+        else []
+    )
 
-    # ========================================================
-    # REMOVE INTERNAL FIELDS
-    # ========================================================
+    metadatas = (
+        metadatas[0]
+        if metadatas
+        else []
+    )
 
-    cleaned_results = []
+    distances = (
+        distances[0]
+        if distances
+        else []
+    )
 
+    # --------------------------------------------------------
+    # Return normalized dictionary
+    # --------------------------------------------------------
 
-    for result in final_results:
-
-        cleaned_results.append({
-
-            "text": result["text"],
-
-            "source": result["source"],
-
-            "page": result["page"],
-
-            "distance": result["distance"]
-
-        })
-
-
-    return cleaned_results
+    return {
+        "documents": documents,
+        "metadatas": metadatas,
+        "distances": distances
+    }
 
 
 # ============================================================
-# TEST SEARCH
+# TEST
 # ============================================================
 
 def main():
 
-    query = input(
-        "\nEnter your question: "
-    )
+    print("\n" + "=" * 70)
+    print("SEARCH TEST")
+    print("=" * 70)
 
+    query = (
+        "What are the four verticals "
+        "of PMAY-U 2.0?"
+    )
 
     results = search(
         query,
-        top_k=5
+        top_k=3
     )
 
+    print(
+        f"\nDocuments found: "
+        f"{len(results['documents'])}"
+    )
 
-    print("\n" + "=" * 70)
-    print("FINAL RETRIEVAL RESULTS")
-    print("=" * 70)
-
-
-    for i, result in enumerate(
-        results,
-        start=1
+    for i, document in enumerate(
+        results["documents"]
     ):
 
+        metadata = (
+            results["metadatas"][i]
+            if i < len(results["metadatas"])
+            else {}
+        )
+
+        distance = (
+            results["distances"][i]
+            if i < len(results["distances"])
+            else None
+        )
+
+        print("\n" + "-" * 70)
+
         print(
-            "\n"
-            + "-" * 70
+            f"RESULT {i + 1}"
         )
 
         print(
-            f"RESULT {i}"
+            f"Source: "
+            f"{metadata.get('source', 'Unknown')}"
         )
 
         print(
-            f"Source: {result['source']}"
+            f"Page: "
+            f"{metadata.get('page', 'Unknown')}"
         )
 
-        print(
-            f"Page: {result['page']}"
-        )
+        if distance is not None:
 
-        print(
-            f"Distance: {result['distance']:.4f}"
-        )
+            print(
+                f"Distance: "
+                f"{distance:.4f}"
+            )
 
         print("\nText:")
 
-        print(
-            result["text"]
-        )
+        print(document)
 
-
-# ============================================================
-# RUN
-# ============================================================
 
 if __name__ == "__main__":
 

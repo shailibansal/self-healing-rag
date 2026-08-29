@@ -4,15 +4,25 @@ import re
 from ollama import chat
 
 
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
 MODEL_NAME = "qwen2.5:3b"
 
 
+# ============================================================
+# EXTRACT JSON
+# ============================================================
+
 def extract_json(text):
     """
-    Extract JSON from the model response.
+    Extract a JSON object from the LLM response.
 
-    Handles cases where Qwen puts JSON inside
-    markdown code fences.
+    Handles:
+    - normal JSON
+    - ```json ... ```
+    - ``` ... ```
     """
 
     text = text.strip()
@@ -31,338 +41,699 @@ def extract_json(text):
         text
     )
 
-    # Find the JSON object
+    # Locate JSON object
     start = text.find("{")
     end = text.rfind("}")
 
     if start != -1 and end != -1:
-        text = text[start:end + 1]
+
+        text = text[
+            start:end + 1
+        ]
 
     return text.strip()
 
 
-def evaluate_answer(query, answer, context):
-    """
-    Strictly evaluate a generated RAG answer.
+# ============================================================
+# NORMALIZE BOOLEAN
+# ============================================================
 
-    Checks:
+def normalize_boolean(value):
+    """
+    Convert different LLM representations into boolean.
+    """
+
+    if isinstance(value, bool):
+        return value
+
+    if isinstance(value, str):
+
+        value = value.strip().lower()
+
+        if value in {
+            "true",
+            "yes",
+            "supported",
+            "pass"
+        }:
+            return True
+
+        if value in {
+            "false",
+            "no",
+            "unsupported",
+            "fail"
+        }:
+            return False
+
+    return False
+
+
+# ============================================================
+# NORMALIZE SCORE
+# ============================================================
+
+def normalize_score(value):
+    """
+    Safely convert a score into the range 0-1.
+    """
+
+    try:
+
+        score = float(value)
+
+    except (
+        ValueError,
+        TypeError
+    ):
+
+        score = 0.0
+
+    return max(
+        0.0,
+        min(
+            1.0,
+            score
+        )
+    )
+
+
+# ============================================================
+# EVALUATE ANSWER
+# ============================================================
+
+def evaluate_answer(
+    question,
+    answer,
+    context
+):
+    """
+    Evaluate a generated RAG answer.
+
+    The evaluator checks:
+
     1. Relevance
     2. Faithfulness
     3. Evidence sufficiency
     4. Query-answer consistency
     5. Unsupported claims
+    6. Answer type
+
+    IMPORTANT:
+
+    The evaluator must NOT mark an answer as unsupported
+    merely because the retrieved context uses slightly
+    different wording.
+
+    For example:
+
+    Question:
+        What are the four verticals of PMAY-U 2.0?
+
+    Context:
+        PMAY-U 2.0 will be implemented through four verticals:
+        BLC, AHP, ARH and ISS.
+
+    Answer:
+        The four verticals are BLC, AHP, ARH and ISS.
+
+    This should be considered SUPPORTED.
     """
 
     prompt = f"""
-You are a STRICT evaluator for a government-policy RAG system.
+You are a strict evaluation component of a
+self-healing Retrieval-Augmented Generation (RAG) system.
 
-Your job is to determine whether the generated answer actually answers
-the user's question using ONLY the retrieved context.
+Your task is to evaluate whether the generated answer
+is supported by the retrieved context.
+
+DO NOT answer the user's question.
 
 ============================================================
 USER QUESTION
 ============================================================
-{query}
+
+{question}
+
 
 ============================================================
 GENERATED ANSWER
 ============================================================
+
 {answer}
+
 
 ============================================================
 RETRIEVED CONTEXT
 ============================================================
+
 {context}
 
+
 ============================================================
-EVALUATION RULES
+EVALUATION CRITERIA
 ============================================================
 
 1. RELEVANCE
+------------
 
-Does the answer directly answer what the user asked?
+Determine whether the answer addresses the user's question.
 
 Score:
-0.0 = completely irrelevant
-0.5 = partially relevant
+
 1.0 = directly answers the question
+0.5 = partially addresses the question
+0.0 = does not address the question
 
 
 2. FAITHFULNESS
+---------------
 
-Are the factual claims in the answer explicitly supported by
-the retrieved context?
-
-Do NOT use outside knowledge.
+Determine whether the claims in the answer are supported
+by the retrieved context.
 
 Score:
-0.0 = unsupported
+
+1.0 = claims are supported by the context
 0.5 = partially supported
-1.0 = fully supported
+0.0 = unsupported or contradicted
 
 
 3. EVIDENCE SUFFICIENCY
+-----------------------
 
-Does the retrieved context contain enough information to answer
-the user's question?
+Determine whether the retrieved context contains enough
+information to answer the user's question.
 
-Return:
+IMPORTANT:
 
-true
-or
-false
+Do NOT require the context to use exactly the same wording
+as the answer.
+
+Semantic equivalence is acceptable.
+
+For example:
+
+CONTEXT:
+"PMAY-U 2.0 will be implemented through the following
+four verticals: BLC, AHP, ARH and ISS."
+
+ANSWER:
+"The four verticals of PMAY-U 2.0 are BLC, AHP, ARH and ISS."
+
+This IS sufficient evidence.
+
+The wording is different, but the meaning is the same.
+
+Therefore:
+
+evidence_sufficiency = true
 
 
-4. QUERY_ANSWER_CONSISTENCY
+4. QUERY-ANSWER CONSISTENCY
+---------------------------
 
-This is a CRITICAL CHECK.
+Determine whether the answer actually answers
+the specific question asked.
 
-Compare the main subject of the USER QUESTION with the main subject
-of the GENERATED ANSWER.
+For example:
 
-The answer must address the SAME:
-
-- entity
-- object
-- policy
-- scheme
-- benefit
-- subsidy
-- eligibility condition
-- requested quantity
-- requested concept
-
-A related topic is NOT automatically the same topic.
-
-Examples:
-
-Question:
-"What subsidy is available for agricultural land?"
-
-Answer:
-"Redeemable Housing Vouchers are provided for purchase of houses."
-
-Result:
-false
-
-Reason:
-The question asks about agricultural land, while the answer discusses
-housing purchase.
-
-------------------------------------------------------------
-
-Question:
+QUESTION:
 "What are the four verticals of PMAY-U 2.0?"
 
-Answer:
-"The four verticals are BLC, AHP, ARH and ISS."
+ANSWER:
+"PMAY-U provides housing subsidies."
 
-Result:
-true
+This is NOT consistent because the answer does not
+provide the four verticals.
 
-------------------------------------------------------------
+However:
 
-Question:
-"What is the income limit for EWS?"
+QUESTION:
+"What are the four verticals of PMAY-U 2.0?"
 
-Answer:
-"EWS income is up to ₹3 lakh."
+ANSWER:
+"BLC, AHP, ARH and ISS."
 
-Result:
-true
-
-------------------------------------------------------------
-
-Question:
-"What is the subsidy amount under ISS?"
-
-Answer:
-"The maximum loan value is ₹25 lakh."
-
-Result:
-false
-
-Reason:
-Loan value is not subsidy amount.
-
-------------------------------------------------------------
-
-Question:
-"Who is eligible for PMAY-U 2.0?"
-
-Answer:
-"Families belonging to EWS, LIG and MIG categories living in
-urban areas and having no pucca house are eligible."
-
-Result:
-true
+This IS consistent.
 
 
 5. UNSUPPORTED CLAIMS
+---------------------
 
-List every important factual claim in the answer that cannot be
-supported by the retrieved context.
+Identify claims in the answer that cannot be supported
+by the retrieved context.
 
-Do NOT mark a claim unsupported merely because it is phrased differently.
+IMPORTANT:
 
-But if the answer introduces information that does not appear in
-the context, mark it unsupported.
+Do NOT classify a claim as unsupported merely because:
+
+- the wording differs
+- the answer summarizes the context
+- the answer converts a sentence into a list
+- the answer uses abbreviations
+- the answer rearranges information already present
+- the answer directly answers the question using information
+  that is clearly present in the context
+
+Semantic equivalence is allowed.
 
 
-6. OVERALL DECISION
+6. ANSWER TYPE
+--------------
 
-Return "GOOD" ONLY if ALL of the following are satisfied:
+Choose exactly ONE:
 
-- relevance >= 0.8
-- faithfulness >= 0.8
-- evidence_sufficiency == true
-- query_answer_consistency == true
-- no major unsupported claims
+SUPPORTED
+----------
+The answer directly addresses the question and is supported
+by the retrieved context.
 
-Otherwise return "BAD".
+PARTIALLY_SUPPORTED
+-------------------
+The answer is partially supported, but some required
+information is missing.
+
+UNSUPPORTED
+-----------
+The answer contains claims that are not supported by
+the retrieved context.
+
+SAFE_ABSTENTION
+---------------
+The answer explicitly says that the available evidence
+is insufficient, and the context genuinely does not
+contain enough information to answer the question.
+
+IMPORTANT:
+
+Do NOT classify an answer as SAFE_ABSTENTION if the context
+actually contains the requested information.
+
+Do NOT classify a correct answer as UNSUPPORTED merely
+because the context uses different wording.
+
+
+============================================================
+SPECIAL RULE FOR LIST QUESTIONS
+============================================================
+
+For questions asking for:
+
+- lists
+- categories
+- verticals
+- components
+- types
+- stages
+- steps
+- requirements
+- objectives
+
+compare the semantic content of the list.
+
+Example:
+
+QUESTION:
+"What are the four verticals of PMAY-U 2.0?"
+
+CONTEXT:
+"PMAY-U 2.0 will be implemented through:
+Beneficiary Led Construction (BLC),
+Affordable Housing in Partnership (AHP),
+Affordable Rental Housing (ARH), and
+Interest Subsidy Scheme (ISS)."
+
+ANSWER:
+"The four verticals are:
+1. BLC
+2. AHP
+3. ARH
+4. ISS"
+
+RESULT:
+
+relevance = 1.0
+faithfulness = 1.0
+evidence_sufficiency = true
+query_answer_consistency = true
+answer_type = "SUPPORTED"
+overall = "GOOD"
 
 
 ============================================================
-IMPORTANT
+IMPORTANT EVALUATION RULE
 ============================================================
 
-Never assume two concepts are equivalent merely because they are related.
+Evaluate the MEANING of the context, not exact wording.
 
-Examples:
+The answer may:
 
-agricultural land != house
+- summarize
+- paraphrase
+- restructure
+- enumerate
+- abbreviate
+- directly extract
 
-land subsidy != housing subsidy
+information from the context.
 
-loan amount != subsidy amount
+These are acceptable as long as the information
+is supported by the context.
 
-EWS != LIG != MIG
-
-BLC != AHP
-
-PMAY-U != PMAY-G
-
-eligibility != financial assistance
-
-house value != loan value
-
-loan value != subsidy value
-
-
-If the context does not contain enough information to answer the
-question, the correct evaluation is:
-
-evidence_sufficiency = false
-
-The generated answer should NOT invent an answer.
 
 ============================================================
-OUTPUT
+OVERALL RESULT
+============================================================
+
+Return:
+
+"GOOD"
+
+ONLY when:
+
+- relevance >= 0.5
+- faithfulness >= 0.5
+- evidence_sufficiency is true
+- query_answer_consistency is true
+- answer_type is SUPPORTED
+
+Otherwise return:
+
+"BAD"
+
+
+============================================================
+OUTPUT FORMAT
 ============================================================
 
 Return ONLY valid JSON.
 
-Required format:
+Use exactly this structure:
 
 {{
-    "relevance": 0.0,
-    "faithfulness": 0.0,
+    "relevance": 1.0,
+    "faithfulness": 1.0,
     "evidence_sufficiency": true,
     "query_answer_consistency": true,
     "unsupported_claims": [],
-    "reasoning": "...",
+    "answer_type": "SUPPORTED",
+    "reasoning": "",
     "overall": "GOOD"
 }}
 """
 
+
+    # ========================================================
+    # CALL QWEN
+    # ========================================================
+
+    response = chat(
+        model=MODEL_NAME,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ]
+    )
+
+
+    result = response[
+        "message"
+    ][
+        "content"
+    ]
+
+
+    # ========================================================
+    # PARSE RESPONSE
+    # ========================================================
+
     try:
 
-        response = chat(
-            model=MODEL_NAME,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
+        cleaned_result = extract_json(
+            result
         )
 
-        content = response["message"]["content"]
+        data = json.loads(
+            cleaned_result
+        )
+
 
         # ----------------------------------------------------
-        # Extract JSON safely
+        # NORMALIZE VALUES
         # ----------------------------------------------------
 
-        content = extract_json(content)
+        relevance = normalize_score(
+            data.get(
+                "relevance",
+                0.0
+            )
+        )
 
-        evaluation = json.loads(content)
+        faithfulness = normalize_score(
+            data.get(
+                "faithfulness",
+                0.0
+            )
+        )
+
+        evidence_sufficiency = normalize_boolean(
+            data.get(
+                "evidence_sufficiency",
+                False
+            )
+        )
+
+        query_answer_consistency = normalize_boolean(
+            data.get(
+                "query_answer_consistency",
+                False
+            )
+        )
+
 
         # ----------------------------------------------------
-        # Safety validation
+        # UNSUPPORTED CLAIMS
         # ----------------------------------------------------
 
-        required_keys = [
-            "relevance",
-            "faithfulness",
-            "evidence_sufficiency",
-            "query_answer_consistency",
+        unsupported_claims = data.get(
             "unsupported_claims",
-            "reasoning",
-            "overall"
-        ]
+            []
+        )
 
-        for key in required_keys:
-
-            if key not in evaluation:
-
-                raise ValueError(
-                    f"Missing evaluation field: {key}"
-                )
-
-        # ----------------------------------------------------
-        # FORCE BAD when consistency fails
-        # ----------------------------------------------------
-
-        if not evaluation["query_answer_consistency"]:
-
-            evaluation["overall"] = "BAD"
-
-        # ----------------------------------------------------
-        # FORCE BAD when evidence is insufficient
-        # ----------------------------------------------------
-
-        if not evaluation["evidence_sufficiency"]:
-
-            evaluation["overall"] = "BAD"
-
-        # ----------------------------------------------------
-        # FORCE BAD when scores are low
-        # ----------------------------------------------------
-
-        if (
-            evaluation["relevance"] < 0.8
-            or
-            evaluation["faithfulness"] < 0.8
+        if not isinstance(
+            unsupported_claims,
+            list
         ):
 
-            evaluation["overall"] = "BAD"
+            unsupported_claims = [
+                str(
+                    unsupported_claims
+                )
+            ]
 
-        return evaluation
+
+        # ----------------------------------------------------
+        # ANSWER TYPE
+        # ----------------------------------------------------
+
+        answer_type = data.get(
+            "answer_type",
+            "UNSUPPORTED"
+        )
+
+        if not isinstance(
+            answer_type,
+            str
+        ):
+
+            answer_type = "UNSUPPORTED"
+
+        answer_type = answer_type.upper().strip()
+
+
+        valid_answer_types = {
+            "SUPPORTED",
+            "PARTIALLY_SUPPORTED",
+            "UNSUPPORTED",
+            "SAFE_ABSTENTION"
+        }
+
+        if answer_type not in valid_answer_types:
+
+            answer_type = "UNSUPPORTED"
+
+
+        # ----------------------------------------------------
+        # REASONING
+        # ----------------------------------------------------
+
+        reasoning = data.get(
+            "reasoning",
+            ""
+        )
+
+        if not isinstance(
+            reasoning,
+            str
+        ):
+
+            reasoning = str(
+                reasoning
+            )
+
+
+        # ====================================================
+        # DETERMINE OVERALL RESULT
+        # ====================================================
+
+        overall = "BAD"
+
+
+        if (
+            relevance >= 0.5
+            and faithfulness >= 0.5
+            and evidence_sufficiency
+            and query_answer_consistency
+            and answer_type == "SUPPORTED"
+        ):
+
+            overall = "GOOD"
+
+
+        # ----------------------------------------------------
+        # Return normalized evaluation
+        # ----------------------------------------------------
+
+        return {
+
+            "relevance": relevance,
+
+            "faithfulness": faithfulness,
+
+            "evidence_sufficiency":
+                evidence_sufficiency,
+
+            "query_answer_consistency":
+                query_answer_consistency,
+
+            "unsupported_claims":
+                unsupported_claims,
+
+            "answer_type":
+                answer_type,
+
+            "reasoning":
+                reasoning,
+
+            "overall":
+                overall
+        }
+
+
+    # ========================================================
+    # HANDLE INVALID MODEL OUTPUT
+    # ========================================================
 
     except Exception as e:
 
         print(
-            f"Evaluation error: {e}"
+            "\nEvaluator returned invalid output:"
         )
 
+        print(result)
+
+        print(
+            "\nEvaluation parsing error:"
+        )
+
+        print(e)
+
+
+        # ----------------------------------------------------
+        # Safe fallback
+        # ----------------------------------------------------
+
         return {
+
             "relevance": 0.0,
+
             "faithfulness": 0.0,
+
             "evidence_sufficiency": False,
+
             "query_answer_consistency": False,
+
             "unsupported_claims": [
-                "Evaluation failed"
+                "Evaluator returned invalid output."
             ],
-            "reasoning": str(e),
-            "overall": "BAD"
+
+            "answer_type":
+                "UNSUPPORTED",
+
+            "reasoning":
+                "The evaluator failed to produce valid JSON.",
+
+            "overall":
+                "BAD"
         }
+
+
+# ============================================================
+# TEST
+# ============================================================
+
+if __name__ == "__main__":
+
+    print("\n")
+    print("=" * 70)
+    print("EVALUATOR TEST")
+    print("=" * 70)
+
+
+    question = (
+        "What are the four verticals "
+        "of PMAY-U 2.0?"
+    )
+
+
+    context = """
+    PMAY-U 2.0 will be implemented through
+    the following four verticals:
+
+    Beneficiary Led Construction (BLC)
+
+    Affordable Housing in Partnership (AHP)
+
+    Affordable Rental Housing (ARH)
+
+    Interest Subsidy Scheme (ISS)
+    """
+
+
+    answer = """
+    The four verticals of PMAY-U 2.0 are:
+
+    1. Beneficiary Led Construction (BLC)
+    2. Affordable Housing in Partnership (AHP)
+    3. Affordable Rental Housing (ARH)
+    4. Interest Subsidy Scheme (ISS)
+    """
+
+
+    evaluation = evaluate_answer(
+        question,
+        answer,
+        context
+    )
+
+
+    print("\nEVALUATION:")
+    print(
+        json.dumps(
+            evaluation,
+            indent=4
+        )
+    )

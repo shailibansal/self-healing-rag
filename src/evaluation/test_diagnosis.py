@@ -1,4 +1,4 @@
-from failure_diagnosis import diagnose_failure
+from src.evaluation.failure_diagnosis import diagnose_failure
 
 
 question = """
